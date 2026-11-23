@@ -1,6 +1,6 @@
 import { z } from "zod";
-import { EVIDENCE_STATES, FLOW_STAGES, localRulesV1, type DiaryNote, type DiaryView } from "./rua-diary";
-import { canonicalTopicName } from "./rua-timeline";
+import { EVIDENCE_STATES, FLOW_STAGES, localRulesV1, type DiaryNote, type DiaryView, type TopicStatus } from "./rua-diary";
+import { buildTimeline, canonicalTopicName } from "./rua-timeline";
 
 export const OWNER = "cmmitn4830000fc0jt8c1l2jf";
 export const DIRECTOR = "cmmius59l000ihlpo4a4cpfq2";
@@ -27,12 +27,27 @@ const checkpointInput = z.object({
     return url.protocol === "https:" && !url.username && !url.password;
   }) }).strict()).max(5),
 }).strict().refine(value => value.evidence !== "자료에서 확인" || value.sources.length > 0);
+const topicStatusInput = z.object({
+  key: singleLine(300).refine(value => canonicalTopicName(value) === value),
+  completed: z.boolean(),
+  expectedRevision: z.number().int().positive().nullable(),
+}).strict();
+const TOPIC_STATUS_MARKER = "RUA_TOPIC_STATUS_7C2D_V1_";
+export const isReservedRuaTopicStatusRaw = (raw: unknown) =>
+  typeof raw === "string" && raw.startsWith(TOPIC_STATUS_MARKER);
 const CHECKPOINT_MARKER = "RUA_CHECKPOINT_V1_";
 const checkpointBytes = (value: unknown) => Buffer.from(JSON.stringify(value), "utf8");
 
 /** Persist checkpoints as backwards-compatible diary commands. An older app can
  * replay the row as a single opaque excerpt, so a rollback does not break the journal. */
 export function durableRuaCommand(input: unknown): unknown {
+  if (input && typeof input === "object" && (input as { action?: unknown }).action === "topicStatus") {
+    const parsed = commandSchema.safeParse(input);
+    if (!parsed.success || !parsed.data.topicStatus || parsed.data.source !== "human")
+      throw new WorkError(400, "프로젝트 상태 변경을 확인해 주세요.");
+    const raw = TOPIC_STATUS_MARKER + checkpointBytes(parsed.data.topicStatus).toString("base64url");
+    return { action: "diary", key: parsed.data.key, raw, source: "human" };
+  }
   if (!input || typeof input !== "object" || (input as { action?: unknown }).action !== "checkpoint") return input;
   const parsed = commandSchema.safeParse(input);
   if (!parsed.success || !parsed.data.checkpoint || parsed.data.source !== "human")
@@ -56,13 +71,24 @@ function readCheckpoint(raw: string | undefined, source: "human" | "ai") {
   }
 }
 
+function readTopicStatus(raw: string | undefined, source: "human" | "ai") {
+  if (!isReservedRuaTopicStatusRaw(raw) || source !== "human") return;
+  try {
+    const token = raw!.slice(TOPIC_STATUS_MARKER.length);
+    const decoded = Buffer.from(token, "base64url");
+    if (decoded.toString("base64url") !== token) return;
+    const item = topicStatusInput.safeParse(JSON.parse(decoded.toString("utf8")));
+    return item.success ? item.data : undefined;
+  } catch { return; }
+}
+
 const sharedInput = z.object({ instruction: text, deadline: z.string().datetime(), acceptance: text, materials: z.array(link).max(10) }).strict();
 export const commandSchema = z.object({
-  action: z.enum(["project", "draft", "assign", "acknowledge", "view", "start", "report", "review", "complete", "diary", "classify", "checkpoint"]),
+  action: z.enum(["project", "draft", "assign", "acknowledge", "view", "start", "report", "review", "complete", "diary", "classify", "checkpoint", "topicStatus"]),
   key: z.string().min(8).max(100), id: z.string().optional(), version: z.number().int().positive().optional(),
   source: z.enum(["human", "ai"]), confirmed: z.boolean().optional(),
   project: projectInput.optional(), shared: sharedInput.optional(), report: text.optional(),
-  checkpoint: checkpointInput.optional(),
+  checkpoint: checkpointInput.optional(), topicStatus: topicStatusInput.optional(),
   raw: z.string().max(12000).refine(v => v.trim().length > 0).optional(),
   classification: z.object({ index: z.number().int().nonnegative(), project: z.string().trim().min(1).max(100).nullable(), stage: z.enum(FLOW_STAGES) }).strict().optional(),
 }).strict();
@@ -75,7 +101,7 @@ export type WorkItem = z.infer<typeof sharedInput> & {
   report: string | null; completedAt: string | null;
 };
 type Event = { actor: string; target: string; source: "human" | "ai"; action: string; version: number; at: string; key: string; confirmed: boolean };
-type WorkResult = Project | WorkItem | DiaryNote;
+type WorkResult = Project | WorkItem | DiaryNote | (TopicStatus & { version: number });
 /** Local mock only: no DB, notifications, search index, or external AI calls. */
 export class RuaWorkStore {
   constructor(private clock: () => string = () => new Date().toISOString()) {}
@@ -84,10 +110,11 @@ export class RuaWorkStore {
   private events: Event[] = [];
   private receipts = new Map<string, { body: string; result: WorkResult }>();
   private notes = new Map<string, DiaryNote>();
+  private topicStatuses = new Map<string, TopicStatus>();
   private noteSequence = 0;
   private sequence = 0;
   readProject(actor: string | null) { ownerOnly(actor); return structuredClone(this.project); }
-  readDiary(actor: string | null): DiaryView { ownerOnly(actor); return structuredClone({ notes: [...this.notes.values()] }); }
+  readDiary(actor: string | null): DiaryView { ownerOnly(actor); return structuredClone({ notes: [...this.notes.values()], ...(this.topicStatuses.size ? { topicStatuses: [...this.topicStatuses.values()] } : {}) }); }
   list(actor: string | null) {
     signedIn(actor);
     return structuredClone([...this.items.values()].filter(i => actor === OWNER || (i.assignee === actor && i.state !== "draft")));
@@ -98,7 +125,7 @@ export class RuaWorkStore {
     const parsed = commandSchema.safeParse(input);
     if (!parsed.success) throw new WorkError(400, "입력 형식이 올바르지 않습니다.");
     const c: Command = parsed.data;
-    const ownerAction = ["project", "draft", "assign", "review", "complete", "diary", "classify", "checkpoint"].includes(c.action);
+    const ownerAction = ["project", "draft", "assign", "review", "complete", "diary", "classify", "checkpoint", "topicStatus"].includes(c.action);
     if (ownerAction) ownerOnly(actor);
     else if (actor !== DIRECTOR) throw new WorkError(404, "찾을 수 없습니다.");
     const receiptKey = `${actor}:${c.key}`;
@@ -112,7 +139,20 @@ export class RuaWorkStore {
     let result: WorkResult;
     const checkpoint = c.action === "checkpoint" ? c.checkpoint
       : c.action === "diary" ? readCheckpoint(c.raw, c.source) : undefined;
-    if (c.action === "diary" && !checkpoint) {
+    const topicStatus = c.action === "topicStatus" ? c.topicStatus
+      : c.action === "diary" ? readTopicStatus(c.raw, c.source) : undefined;
+    if (topicStatus || c.action === "topicStatus") {
+      if (!topicStatus || c.source !== "human") throw new WorkError(400, "프로젝트 상태 변경을 확인해 주세요.");
+      if (!buildTimeline(this.readDiary(actor)).some(project => project.key === topicStatus.key))
+        throw new WorkError(404, "프로젝트를 찾을 수 없습니다.");
+      const previous = this.topicStatuses.get(topicStatus.key);
+      if ((previous?.revision ?? null) !== topicStatus.expectedRevision || (previous?.completed ?? false) === topicStatus.completed)
+        throw new WorkError(409, "프로젝트 상태가 바뀌었습니다. 새로고침 후 확인하세요.");
+      // Consume a sequence slot as the legacy replay does for the opaque diary command.
+      this.noteSequence++;
+      result = { key: topicStatus.key, completed: topicStatus.completed, changedAt: now, revision: this.noteSequence, version: this.noteSequence };
+      this.topicStatuses.set(topicStatus.key, { key: result.key, completed: result.completed, changedAt: result.changedAt, revision: result.revision });
+    } else if (c.action === "diary" && !checkpoint) {
       if (!c.raw) throw new WorkError(400, "남길 이야기를 적어 주세요.");
       const links = localRulesV1.propose(c.raw);
       if (links.length === 0) links.push({ index: 0, excerpt: c.raw, project: null, stage: "진행 내용", reviewed: false });
@@ -166,7 +206,7 @@ export class RuaWorkStore {
       result.version++;
       this.items.set(result.id, result);
     }
-    this.events.push({ actor, target: "id" in result ? result.id : "private-project", source: c.source, action: c.action, version: result.version, at: now, key: c.key, confirmed: c.confirmed === true });
+    this.events.push({ actor, target: topicStatus?.key ?? ("id" in result ? result.id : "private-project"), source: c.source, action: topicStatus ? "topicStatus" : c.action, version: result.version, at: now, key: c.key, confirmed: c.confirmed === true });
     this.receipts.set(receiptKey, { body, result: structuredClone(result) });
     return structuredClone(result);
   }

@@ -1,9 +1,9 @@
-import type { DiaryLink, DiaryNote, DiaryView } from "./rua-diary";
+import type { DiaryLink, DiaryNote, DiaryView, TopicStatus } from "./rua-diary";
 
 export const canonicalTopicName = (title: string) => title.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("ko-KR");
 
 type TimelineEntry = { note: DiaryNote; link: DiaryLink };
-export type ProjectTimeline = { key: string; title: string; entries: TimelineEntry[]; latest: TimelineEntry; pending: number };
+export type ProjectTimeline = { key: string; title: string; entries: TimelineEntry[]; latest: TimelineEntry; pending: number; status?: TopicStatus };
 export const diaryTime = (iso: string) => new Intl.DateTimeFormat("ko-KR", {
   year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Seoul",
 }).format(new Date(iso));
@@ -20,10 +20,11 @@ export function buildTimeline(view: DiaryView): ProjectTimeline[] {
       else groups.set(key, [{ note, link }]);
     }
   }
+  const statuses = new Map(view.topicStatuses?.map(status => [status.key, status]));
   return [...groups].map(([key, entries]) => {
     entries.sort((a, b) => Date.parse(a.note.createdAt) - Date.parse(b.note.createdAt));
     const title = entries.find(item => item.link.reviewed)?.link.project ?? entries[0].link.project!;
-    return { key, title, entries, latest: entries.at(-1)!, pending: entries.filter(item => !item.link.reviewed).length };
+    return { key, title, entries, latest: entries.at(-1)!, pending: entries.filter(item => !item.link.reviewed).length, status: statuses.get(key) };
   }).sort((a, b) => Date.parse(b.latest.note.createdAt) - Date.parse(a.latest.note.createdAt) || a.title.localeCompare(b.title, "ko-KR"));
 }
 
@@ -63,8 +64,9 @@ export function projectHandoff(project: ProjectTimeline) {
   const latest = verified.at(-1)!;
   return [
     `프로젝트: ${project.title}`,
+    `현재 상태: ${project.status?.completed ? "완료" : "진행 중"}`,
     `최신 확인 기록: ${latest.link.excerpt}`,
-    `다음 단계(최신 기록 기준): ${latest.note.checkpoint?.nextStep ?? "기록되지 않음"}`,
+    `다음 단계(최신 기록 기준): ${project.status?.completed ? "없음 (프로젝트 완료)" : latest.note.checkpoint?.nextStep ?? "기록되지 않음"}`,
     "아래 시간순 기록을 읽고 업무를 이어가세요. 분류 확인은 사실 검증이나 실행 승인을 의미하지 않습니다.",
     ...(project.pending ? [`미확인 분류 ${project.pending}건은 제외했습니다.`] : []),
     "",

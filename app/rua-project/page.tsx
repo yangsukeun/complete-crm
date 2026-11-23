@@ -13,5 +13,5 @@ export default async function Page() {
   let diary;
   try { diary = await store.readDiary(actor); }
   finally { store.close(); }
-  return <main className="mx-auto max-w-4xl space-y-6 px-4 py-6 sm:p-8"><DiaryPanel initial={diary} /></main>;
+  return <main className="mx-auto max-w-6xl space-y-6 px-4 py-6 sm:p-8"><DiaryPanel initial={diary} /></main>;
 }

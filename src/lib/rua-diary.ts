@@ -13,7 +13,8 @@ export type Checkpoint = {
   evidence: typeof EVIDENCE_STATES[number];
 };
 export type DiaryNote = { id: string; raw: string; createdAt: string; version: number; classifier: "local-rules-v1" | "owner-checkpoint-v1"; links: DiaryLink[]; checkpoint?: Checkpoint };
-export type DiaryView = { notes: DiaryNote[] };
+export type TopicStatus = { key: string; completed: boolean; changedAt: string; revision: number };
+export type DiaryView = { notes: DiaryNote[]; topicStatuses?: TopicStatus[] };
 export interface DiaryClassificationAdapter { kind: "local-rules-v1"; propose(raw: string): DiaryLink[] }
 /** Versioned and deterministic; keep v1 unchanged so journal replay is stable.
  * These are explicit demo project-name matches, not LLM semantic analysis.

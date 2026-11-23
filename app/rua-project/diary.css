@@ -31,3 +31,12 @@
 .rua-handoff textarea{font-size:13px;margin-bottom:10px}.rua-handoff[open]>summary{font-weight:650}
 .diary-original,.diary-link blockquote{overflow-wrap:anywhere}
 @media(max-width:540px){.rua-fields{grid-template-columns:1fr}.rua-entry-fields div{grid-template-columns:60px minmax(0,1fr)}}
+
+.rua-columns{display:grid;grid-template-columns:minmax(0,5fr) minmax(0,6fr);align-items:start;gap:20px}
+.rua-column{min-width:0}
+.rua-column > :first-child{margin-top:0}
+.rua-story-column .diary-composer{margin-top:4px;padding:16px}
+.rua-story-column .diary-composer-footer{flex-wrap:wrap}
+.diary-shell :is(input,select,textarea){max-width:100%;box-sizing:border-box}
+.rua-project-count{flex-shrink:0}
+@media(max-width:760px){.rua-columns{grid-template-columns:minmax(0,1fr);gap:12px}}

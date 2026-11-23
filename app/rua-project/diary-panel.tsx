@@ -43,6 +43,8 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
   const topicInput = useRef<HTMLInputElement>(null);
   const archive = useRef<HTMLDetailsElement>(null);
   const projects = useMemo(() => buildTimeline(view), [view]);
+  const active = projects.filter(project => !project.status?.completed);
+  const completed = projects.filter(project => project.status?.completed);
   const titles = projects.map(project => project.title);
   const matchedTopic = projects.find(project => project.key === canonicalTopicName(topic));
   const unassigned = view.notes.reduce((sum, note) => sum + note.links.filter(link => !link.project).length, 0);
@@ -73,7 +75,7 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
       setView(await next.json());
       pending.current = null;
       setMessage(body.action === "diary" ? "원문을 남겼어요. 아래에서 프로젝트에 연결할 수 있어요."
-        : body.action === "checkpoint" ? "프로젝트의 시간순 기록에 추가했어요." : "연결을 바꿨어요. 원문은 그대로 남아 있습니다.");
+        : body.action === "checkpoint" ? "프로젝트의 시간순 기록에 추가했어요." : body.action === "topicStatus" ? "프로젝트 상태를 바꿨어요. 기존 기록은 그대로 남아 있습니다." : "연결을 바꿨어요. 원문은 그대로 남아 있습니다.");
       return true;
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "연결을 확인한 뒤 다시 시도해 주세요.");
@@ -108,7 +110,7 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
   }
 
   function classification(note: DiaryNote) {
-    return <div className="diary-link-list">{note.links.map(link => {
+  return <div className="diary-link-list">{note.links.map(link => {
       const proposed = link.project ?? suggestTopic(link.excerpt, titles);
       return <div className="diary-link" key={`${link.index}-${note.version}`}>
         <p>{link.project ?? "프로젝트 미지정"} · {link.stage} <span className={link.reviewed ? "diary-reviewed" : "diary-pending"}>{link.reviewed ? "연결 확인함" : "분류 확인 필요"}</span></p>
@@ -133,12 +135,69 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
     })}</div>;
   }
 
+  const projectCard = (project: ProjectTimeline) => <details className="rua-project" key={project.key}>
+        <summary>
+          <span className="rua-project-text"><strong>{project.title}</strong><small>{project.latest.link.excerpt.replace(/\s+/gu, " ")}</small></span>
+          <span className="rua-project-count">{project.status?.completed ? "완료" : "진행 중"} · {project.entries.length}건<span className="rua-chevron" aria-hidden="true">⌄</span></span>
+        </summary>
+        <div className="rua-project-content">
+          <div className="rua-project-actions">
+            {!project.status?.completed && <button type="button" onClick={() => openComposer(project.title)}>이 프로젝트 이어 쓰기</button>}
+            <button type="button" disabled={busy} onClick={() => void save({
+              action: "topicStatus", topicStatus: { key: project.key,
+                completed: !project.status?.completed, expectedRevision: project.status?.revision ?? null },
+            })}>{project.status?.completed ? "다시 진행" : "프로젝트 완료 처리"}</button>
+            {project.status?.completed && <span className="rua-hint">완료 표시: {diaryTime(project.status.changedAt)}</span>}
+            {project.pending > 0 && <span className="diary-pending">분류 확인 필요 {project.pending}건</span>}
+          </div>
+          <ol className="diary-timeline">{project.entries.map(entry => {
+            const { note, link } = entry;
+            const details = detailsFor(entry);
+            return <li key={`${note.id}-${link.index}`}>
+              <div><time dateTime={note.createdAt}>{diaryTime(note.createdAt)}</time><span className="diary-phase">{link.stage}</span>
+                {note.checkpoint && <span className="diary-phase">근거: {note.checkpoint.evidence}</span>}
+                {!link.reviewed && <span className="diary-pending">분류 미확인</span>}</div>
+              <p className="rua-entry-summary">{link.excerpt}</p>
+              {!!details.length && <dl className="rua-entry-fields">{details.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>}
+              {(note.checkpoint?.sources ?? []).map((source, index) => {
+                const href = sourceUrl(source.url);
+                return href ? <a className="rua-source" key={index} href={href} target="_blank" rel="noopener noreferrer">{source.label ?? "자료 링크"} ↗</a> : null;
+              })}
+              <a href={`#${note.id}`} onClick={() => { if (archive.current) archive.current.open = true; }}>원문 · 연결 수정</a>
+            </li>;
+          })}</ol>
+          <Handoff project={project} />
+        </div>
+      </details>;
   return <div className="diary-shell">
     <header className="diary-heading">
       <p className="diary-eyebrow">대표 전용 · 업무 이어가기</p>
       <h1>루와의 대화</h1>
       <p>새 주제는 새 프로젝트로, 이어지는 대화는 같은 이름 아래 시간순으로 남겨요.</p>
     </header>
+    <p role="status" className="diary-message">{message}</p>
+    <datalist id="diary-projects">{titles.map(title => <option key={title} value={title} />)}</datalist>
+    <div className="rua-columns">
+      <div className="rua-column rua-story-column" aria-label="오늘의 이야기와 원문 기록">
+    <details className="rua-archive" ref={archive} open>
+      <summary>오늘의 이야기 · 원문 기록과 프로젝트 연결 {unassigned > 0 ? `· 미연결 ${unassigned}건` : ""}</summary>
+      <p className="rua-hint">기존 원문은 그대로 있어요. 이름을 찾지 못한 구간은 기존 프로젝트를 고르거나 새 이름으로 연결할 수 있어요.</p>
+      <form className="diary-composer" onSubmit={async e => { e.preventDefault(); if (await save({ action: "diary", raw })) setRaw(""); }}>
+        <label htmlFor="diary-note">오늘의 이야기</label>
+        <p className="rua-hint">여러 화제가 섞인 원문을 그대로 남겨 둘 수 있어요.</p>
+        <textarea id="diary-note" name="note" value={raw} onChange={e => setRaw(e.target.value)} maxLength={12000} required placeholder="예: 물한골: 고객 답변 대기. 소셜다잇소: 행사 장비 확인." />
+        <div className="diary-composer-footer"><span>나에게만 보관 · 자동 공유 없음</span><button disabled={busy || !raw.trim()}>기록 남기기</button></div>
+      </form>
+      {!view.notes.length && <p className="diary-empty">아직 원문 기록이 없어요.</p>}
+      {[...view.notes].reverse().map(note => <article id={note.id} key={note.id} className="diary-note">
+        <time dateTime={note.createdAt}>{diaryTime(note.createdAt)}</time><p className="diary-original">{note.raw}</p>{classification(note)}
+      </article>)}
+    </details>
+    <details className="rua-archive"><summary>기존 CRM 프로젝트와 연결한 개인 기록</summary>
+      <DiaryProcessingPanel revision={view.notes.map(n => n.id + ":" + n.version).join(",")} />
+    </details>
+      </div>
+      <div className="rua-column rua-project-column" aria-label="프로젝트 목록과 기록 작성">
     <details className="rua-composer" ref={composer}>
       <summary>＋ 프로젝트 기록 추가</summary>
       <form onSubmit={event => void addCheckpoint(event)}>
@@ -164,59 +223,20 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
         <button disabled={busy}>프로젝트 기록 저장</button>
       </form>
     </details>
-    <p role="status" className="diary-message">{message}</p>
-    <datalist id="diary-projects">{titles.map(title => <option key={title} value={title} />)}</datalist>
     <section className="rua-projects" aria-label="프로젝트">
       <h2>프로젝트</h2>
       <p className="rua-hint">최근에 갱신된 프로젝트가 먼저 보여요. 제목을 누르면 처음부터 최신까지 펼쳐집니다.</p>
-      {!projects.length && <p className="diary-empty">첫 프로젝트를 추가하거나 아래 원문을 프로젝트에 연결해 보세요.</p>}
-      {projects.map(project => <details className="rua-project" key={project.key}>
-        <summary>
-          <span className="rua-project-text"><strong>{project.title}</strong><small>{project.latest.link.excerpt.replace(/\s+/gu, " ")}</small></span>
-          <span className="rua-project-count">{project.entries.length}건<span className="rua-chevron" aria-hidden="true">⌄</span></span>
-        </summary>
-        <div className="rua-project-content">
-          <div className="rua-project-actions">
-            <button type="button" onClick={() => openComposer(project.title)}>이 프로젝트 이어 쓰기</button>
-            {project.pending > 0 && <span className="diary-pending">분류 확인 필요 {project.pending}건</span>}
-          </div>
-          <ol className="diary-timeline">{project.entries.map(entry => {
-            const { note, link } = entry;
-            const details = detailsFor(entry);
-            return <li key={`${note.id}-${link.index}`}>
-              <div><time dateTime={note.createdAt}>{diaryTime(note.createdAt)}</time><span className="diary-phase">{link.stage}</span>
-                {note.checkpoint && <span className="diary-phase">근거: {note.checkpoint.evidence}</span>}
-                {!link.reviewed && <span className="diary-pending">분류 미확인</span>}</div>
-              <p className="rua-entry-summary">{link.excerpt}</p>
-              {!!details.length && <dl className="rua-entry-fields">{details.map(([name, value]) => <div key={name}><dt>{name}</dt><dd>{value}</dd></div>)}</dl>}
-              {(note.checkpoint?.sources ?? []).map((source, index) => {
-                const href = sourceUrl(source.url);
-                return href ? <a className="rua-source" key={index} href={href} target="_blank" rel="noopener noreferrer">{source.label ?? "자료 링크"} ↗</a> : null;
-              })}
-              <a href={`#${note.id}`} onClick={() => { if (archive.current) archive.current.open = true; }}>원문 · 연결 수정</a>
-            </li>;
-          })}</ol>
-          <Handoff project={project} />
-        </div>
-      </details>)}
+      {!projects.length && <p className="diary-empty">첫 프로젝트를 추가하거나 왼쪽 원문을 프로젝트에 연결해 보세요.</p>}
+      {!!projects.length && !active.length && <p className="diary-empty">진행 중인 프로젝트가 없어요.</p>}
+      {active.map(projectCard)}
+      {!!completed.length && <details className="rua-archive">
+        <summary>완료 프로젝트 · {completed.length}건</summary>
+        <p className="rua-hint">기록은 그대로 남아요. 필요하면 다시 진행할 수 있어요.</p>
+        {completed.map(projectCard)}
+      </details>}
     </section>
-    <details className="rua-archive" ref={archive}>
-      <summary>원문 기록과 프로젝트 연결 {unassigned > 0 ? `· 미연결 ${unassigned}건` : ""}</summary>
-      <p className="rua-hint">기존 원문은 그대로 있어요. 이름을 찾지 못한 구간은 기존 프로젝트를 고르거나 새 이름으로 연결할 수 있어요.</p>
-      <form className="diary-composer" onSubmit={async e => { e.preventDefault(); if (await save({ action: "diary", raw })) setRaw(""); }}>
-        <label htmlFor="diary-note">오늘의 이야기</label>
-        <p className="rua-hint">여러 화제가 섞인 원문을 그대로 남겨 둘 수 있어요.</p>
-        <textarea id="diary-note" name="note" value={raw} onChange={e => setRaw(e.target.value)} maxLength={12000} required placeholder="예: 물한골: 고객 답변 대기. 소셜다잇소: 행사 장비 확인." />
-        <div className="diary-composer-footer"><span>나에게만 보관 · 자동 공유 없음</span><button disabled={busy || !raw.trim()}>기록 남기기</button></div>
-      </form>
-      {!view.notes.length && <p className="diary-empty">아직 원문 기록이 없어요.</p>}
-      {[...view.notes].reverse().map(note => <article id={note.id} key={note.id} className="diary-note">
-        <time dateTime={note.createdAt}>{diaryTime(note.createdAt)}</time><p className="diary-original">{note.raw}</p>{classification(note)}
-      </article>)}
-    </details>
-    <details className="rua-archive"><summary>기존 CRM 프로젝트와 연결한 개인 기록</summary>
-      <DiaryProcessingPanel revision={view.notes.map(n => n.id + ":" + n.version).join(",")} />
-    </details>
+      </div>
+    </div>
     <p className="diary-sharing">대표 전용 기록입니다. 이 화면에 저장된 기록만 정리하며, ChatGPT 대화 자동 수집·다른 AI 전송·직원 공유는 연결되지 않았습니다.</p>
   </div>;
 }
