@@ -1,5 +1,5 @@
 import { z } from "zod";
-import { EVIDENCE_STATES, FLOW_STAGES, localRulesV1, type DiaryNote, type DiaryView, type TopicStatus } from "./rua-diary";
+import { EVIDENCE_STATES, FLOW_STAGES, TOPIC_PRIORITIES, localRulesV1, type DiaryNote, type DiaryView, type TopicStatus, type TopicPriority } from "./rua-diary";
 import { buildTimeline, canonicalTopicName } from "./rua-timeline";
 
 export const OWNER = "cmmitn4830000fc0jt8c1l2jf";
@@ -32,6 +32,14 @@ const topicStatusInput = z.object({
   completed: z.boolean(),
   expectedRevision: z.number().int().positive().nullable(),
 }).strict();
+const topicPriorityInput = z.object({
+  key: singleLine(300).refine(value => canonicalTopicName(value) === value),
+  priority: z.enum(TOPIC_PRIORITIES),
+  expectedRevision: z.number().int().positive().nullable(),
+}).strict();
+const TOPIC_PRIORITY_MARKER = "RUA_TOPIC_PRIORITY_7C2D_V1_";
+export const isReservedRuaTopicPriorityRaw = (raw: unknown) =>
+  typeof raw === "string" && raw.startsWith(TOPIC_PRIORITY_MARKER);
 const TOPIC_STATUS_MARKER = "RUA_TOPIC_STATUS_7C2D_V1_";
 export const isReservedRuaTopicStatusRaw = (raw: unknown) =>
   typeof raw === "string" && raw.startsWith(TOPIC_STATUS_MARKER);
@@ -46,6 +54,13 @@ export function durableRuaCommand(input: unknown): unknown {
     if (!parsed.success || !parsed.data.topicStatus || parsed.data.source !== "human")
       throw new WorkError(400, "프로젝트 상태 변경을 확인해 주세요.");
     const raw = TOPIC_STATUS_MARKER + checkpointBytes(parsed.data.topicStatus).toString("base64url");
+    return { action: "diary", key: parsed.data.key, raw, source: "human" };
+  }
+  if (input && typeof input === "object" && (input as { action?: unknown }).action === "topicPriority") {
+    const parsed = commandSchema.safeParse(input);
+    if (!parsed.success || !parsed.data.topicPriority || parsed.data.source !== "human")
+      throw new WorkError(400, "프로젝트 우선순위를 확인해 주세요.");
+    const raw = TOPIC_PRIORITY_MARKER + checkpointBytes(parsed.data.topicPriority).toString("base64url");
     return { action: "diary", key: parsed.data.key, raw, source: "human" };
   }
   if (!input || typeof input !== "object" || (input as { action?: unknown }).action !== "checkpoint") return input;
@@ -82,13 +97,24 @@ function readTopicStatus(raw: string | undefined, source: "human" | "ai") {
   } catch { return; }
 }
 
+function readTopicPriority(raw: string | undefined, source: "human" | "ai") {
+  if (!isReservedRuaTopicPriorityRaw(raw) || source !== "human") return;
+  try {
+    const token = raw!.slice(TOPIC_PRIORITY_MARKER.length);
+    const decoded = Buffer.from(token, "base64url");
+    if (decoded.toString("base64url") !== token) return;
+    const item = topicPriorityInput.safeParse(JSON.parse(decoded.toString("utf8")));
+    return item.success ? item.data : undefined;
+  } catch { return; }
+}
+
 const sharedInput = z.object({ instruction: text, deadline: z.string().datetime(), acceptance: text, materials: z.array(link).max(10) }).strict();
 export const commandSchema = z.object({
-  action: z.enum(["project", "draft", "assign", "acknowledge", "view", "start", "report", "review", "complete", "diary", "classify", "checkpoint", "topicStatus"]),
+  action: z.enum(["project", "draft", "assign", "acknowledge", "view", "start", "report", "review", "complete", "diary", "classify", "checkpoint", "topicStatus", "topicPriority"]),
   key: z.string().min(8).max(100), id: z.string().optional(), version: z.number().int().positive().optional(),
   source: z.enum(["human", "ai"]), confirmed: z.boolean().optional(),
   project: projectInput.optional(), shared: sharedInput.optional(), report: text.optional(),
-  checkpoint: checkpointInput.optional(), topicStatus: topicStatusInput.optional(),
+  checkpoint: checkpointInput.optional(), topicStatus: topicStatusInput.optional(), topicPriority: topicPriorityInput.optional(),
   raw: z.string().max(12000).refine(v => v.trim().length > 0).optional(),
   classification: z.object({ index: z.number().int().nonnegative(), project: z.string().trim().min(1).max(100).nullable(), stage: z.enum(FLOW_STAGES) }).strict().optional(),
 }).strict();
@@ -101,7 +127,7 @@ export type WorkItem = z.infer<typeof sharedInput> & {
   report: string | null; completedAt: string | null;
 };
 type Event = { actor: string; target: string; source: "human" | "ai"; action: string; version: number; at: string; key: string; confirmed: boolean };
-type WorkResult = Project | WorkItem | DiaryNote | (TopicStatus & { version: number });
+type WorkResult = Project | WorkItem | DiaryNote | ((TopicStatus | TopicPriority) & { version: number });
 /** Local mock only: no DB, notifications, search index, or external AI calls. */
 export class RuaWorkStore {
   constructor(private clock: () => string = () => new Date().toISOString()) {}
@@ -111,10 +137,11 @@ export class RuaWorkStore {
   private receipts = new Map<string, { body: string; result: WorkResult }>();
   private notes = new Map<string, DiaryNote>();
   private topicStatuses = new Map<string, TopicStatus>();
+  private topicPriorities = new Map<string, TopicPriority>();
   private noteSequence = 0;
   private sequence = 0;
   readProject(actor: string | null) { ownerOnly(actor); return structuredClone(this.project); }
-  readDiary(actor: string | null): DiaryView { ownerOnly(actor); return structuredClone({ notes: [...this.notes.values()], ...(this.topicStatuses.size ? { topicStatuses: [...this.topicStatuses.values()] } : {}) }); }
+  readDiary(actor: string | null): DiaryView { ownerOnly(actor); return structuredClone({ notes: [...this.notes.values()], ...(this.topicStatuses.size ? { topicStatuses: [...this.topicStatuses.values()] } : {}), ...(this.topicPriorities.size ? { topicPriorities: [...this.topicPriorities.values()] } : {}) }); }
   list(actor: string | null) {
     signedIn(actor);
     return structuredClone([...this.items.values()].filter(i => actor === OWNER || (i.assignee === actor && i.state !== "draft")));
@@ -125,7 +152,7 @@ export class RuaWorkStore {
     const parsed = commandSchema.safeParse(input);
     if (!parsed.success) throw new WorkError(400, "입력 형식이 올바르지 않습니다.");
     const c: Command = parsed.data;
-    const ownerAction = ["project", "draft", "assign", "review", "complete", "diary", "classify", "checkpoint", "topicStatus"].includes(c.action);
+    const ownerAction = ["project", "draft", "assign", "review", "complete", "diary", "classify", "checkpoint", "topicStatus", "topicPriority"].includes(c.action);
     if (ownerAction) ownerOnly(actor);
     else if (actor !== DIRECTOR) throw new WorkError(404, "찾을 수 없습니다.");
     const receiptKey = `${actor}:${c.key}`;
@@ -141,7 +168,21 @@ export class RuaWorkStore {
       : c.action === "diary" ? readCheckpoint(c.raw, c.source) : undefined;
     const topicStatus = c.action === "topicStatus" ? c.topicStatus
       : c.action === "diary" ? readTopicStatus(c.raw, c.source) : undefined;
-    if (topicStatus || c.action === "topicStatus") {
+    const topicPriority = c.action === "topicPriority" ? c.topicPriority
+      : c.action === "diary" ? readTopicPriority(c.raw, c.source) : undefined;
+    if (topicPriority || c.action === "topicPriority") {
+      if (!topicPriority || c.source !== "human") throw new WorkError(400, "프로젝트 우선순위를 확인해 주세요.");
+      const target = buildTimeline(this.readDiary(actor)).find(project => project.key === topicPriority.key);
+      if (!target) throw new WorkError(404, "프로젝트를 찾을 수 없습니다.");
+      if (target.status?.completed) throw new WorkError(409, "완료한 프로젝트는 다시 진행한 후 우선순위를 바꿀 수 있습니다.");
+      const previous = this.topicPriorities.get(topicPriority.key);
+      if ((previous?.revision ?? null) !== topicPriority.expectedRevision)
+        throw new WorkError(409, "우선순위가 이미 바뀌었습니다. 새로고침 후 확인하세요.");
+      const revision = ++this.noteSequence;
+      const priority = { key: topicPriority.key, priority: topicPriority.priority, revision };
+      result = { ...priority, version: revision };
+      this.topicPriorities.set(priority.key, priority);
+    } else if (topicStatus || c.action === "topicStatus") {
       if (!topicStatus || c.source !== "human") throw new WorkError(400, "프로젝트 상태 변경을 확인해 주세요.");
       if (!buildTimeline(this.readDiary(actor)).some(project => project.key === topicStatus.key))
         throw new WorkError(404, "프로젝트를 찾을 수 없습니다.");
@@ -206,7 +247,7 @@ export class RuaWorkStore {
       result.version++;
       this.items.set(result.id, result);
     }
-    this.events.push({ actor, target: topicStatus?.key ?? ("id" in result ? result.id : "private-project"), source: c.source, action: topicStatus ? "topicStatus" : c.action, version: result.version, at: now, key: c.key, confirmed: c.confirmed === true });
+    this.events.push({ actor, target: topicPriority?.key ?? topicStatus?.key ?? ("id" in result ? result.id : "private-project"), source: c.source, action: topicPriority ? "topicPriority" : topicStatus ? "topicStatus" : c.action, version: result.version, at: now, key: c.key, confirmed: c.confirmed === true });
     this.receipts.set(receiptKey, { body, result: structuredClone(result) });
     return structuredClone(result);
   }

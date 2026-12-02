@@ -40,3 +40,8 @@
 .diary-shell :is(input,select,textarea){max-width:100%;box-sizing:border-box}
 .rua-project-count{flex-shrink:0}
 @media(max-width:760px){.rua-columns{grid-template-columns:minmax(0,1fr);gap:12px}}
+
+.rua-priority-control { display: inline-flex; gap: .5rem; align-items: center; }
+.diary-shell .rua-priority-control select { width: auto; min-width: 5.5rem; }
+.rua-project-count .rua-priority-urgent { color: #991b1b; background: #fee2e2; }
+.rua-project-count .rua-priority-high { color: #854d0e; background: #fef3c7; }

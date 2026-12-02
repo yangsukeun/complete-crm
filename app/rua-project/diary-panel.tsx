@@ -2,7 +2,7 @@
 
 import { useEffect, useMemo, useRef, useState, type FormEvent } from "react";
 import { DiaryProcessingPanel } from "./processing-panel";
-import { EVIDENCE_STATES, FLOW_STAGES, type DiaryView, type DiaryNote } from "@/lib/rua-diary";
+import { EVIDENCE_STATES, FLOW_STAGES, PRIORITY_LABEL, TOPIC_PRIORITIES, type DiaryView, type DiaryNote } from "@/lib/rua-diary";
 import { buildTimeline, canonicalTopicName, detailsFor, diaryTime, projectHandoff, sourceUrl, suggestTopic, type ProjectTimeline } from "@/lib/rua-timeline";
 
 const field = (form: FormData, key: string) => String(form.get(key) ?? "").trim();
@@ -75,7 +75,7 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
       setView(await next.json());
       pending.current = null;
       setMessage(body.action === "diary" ? "원문을 남겼어요. 아래에서 프로젝트에 연결할 수 있어요."
-        : body.action === "checkpoint" ? "프로젝트의 시간순 기록에 추가했어요." : body.action === "topicStatus" ? "프로젝트 상태를 바꿨어요. 기존 기록은 그대로 남아 있습니다." : "연결을 바꿨어요. 원문은 그대로 남아 있습니다.");
+        : body.action === "checkpoint" ? "프로젝트의 시간순 기록에 추가했어요." : body.action === "topicStatus" ? "프로젝트 상태를 바꿨어요. 기존 기록은 그대로 남아 있습니다." : body.action === "topicPriority" ? "우선순위를 저장했어요." : "연결을 바꿨어요. 원문은 그대로 남아 있습니다.");
       return true;
     } catch (error) {
       setMessage(error instanceof Error ? error.message : "연결을 확인한 뒤 다시 시도해 주세요.");
@@ -138,10 +138,19 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
   const projectCard = (project: ProjectTimeline) => <details className="rua-project" key={project.key}>
         <summary>
           <span className="rua-project-text"><strong>{project.title}</strong><small>{project.latest.link.excerpt.replace(/\s+/gu, " ")}</small></span>
-          <span className="rua-project-count">{project.status?.completed ? "완료" : "진행 중"} · {project.entries.length}건<span className="rua-chevron" aria-hidden="true">⌄</span></span>
+          <span className="rua-project-count">{!project.status?.completed && <span className={`diary-phase rua-priority-${project.priority?.priority ?? "normal"}`}>{PRIORITY_LABEL[project.priority?.priority ?? "normal"]}</span>}{project.status?.completed ? "완료" : "진행 중"} · {project.entries.length}건<span className="rua-chevron" aria-hidden="true">⌄</span></span>
         </summary>
         <div className="rua-project-content">
           <div className="rua-project-actions">
+            {!project.status?.completed && <label className="rua-priority-control">우선순위
+              <select value={project.priority?.priority ?? "normal"} disabled={busy}
+                aria-label={`${project.title} 우선순위`} onChange={event => void save({
+                  action: "topicPriority", topicPriority: { key: project.key, priority: event.currentTarget.value,
+                    expectedRevision: project.priority?.revision ?? null },
+                })}>
+                {TOPIC_PRIORITIES.map(priority => <option key={priority} value={priority}>{PRIORITY_LABEL[priority]}</option>)}
+              </select>
+            </label>}
             {!project.status?.completed && <button type="button" onClick={() => openComposer(project.title)}>이 프로젝트 이어 쓰기</button>}
             <button type="button" disabled={busy} onClick={() => void save({
               action: "topicStatus", topicStatus: { key: project.key,
@@ -225,7 +234,7 @@ export function DiaryPanel({ initial }: { initial: DiaryView }) {
     </details>
     <section className="rua-projects" aria-label="프로젝트">
       <h2>프로젝트</h2>
-      <p className="rua-hint">최근에 갱신된 프로젝트가 먼저 보여요. 제목을 누르면 처음부터 최신까지 펼쳐집니다.</p>
+      <p className="rua-hint">제목을 펼쳐 우선순위를 바꾸세요. 진행 중인 프로젝트는 긴급 → 높음 → 보통 → 낮음 순으로, 같은 순위에서는 최신 기록이 먼저 보여요.</p>
       {!projects.length && <p className="diary-empty">첫 프로젝트를 추가하거나 왼쪽 원문을 프로젝트에 연결해 보세요.</p>}
       {!!projects.length && !active.length && <p className="diary-empty">진행 중인 프로젝트가 없어요.</p>}
       {active.map(projectCard)}

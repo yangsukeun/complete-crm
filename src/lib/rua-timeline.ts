@@ -1,9 +1,9 @@
-import type { DiaryLink, DiaryNote, DiaryView, TopicStatus } from "./rua-diary";
+import { PRIORITY_LABEL, TOPIC_PRIORITIES, type DiaryLink, type DiaryNote, type DiaryView, type TopicPriority, type TopicStatus } from "./rua-diary";
 
 export const canonicalTopicName = (title: string) => title.normalize("NFKC").trim().replace(/\s+/gu, " ").toLocaleLowerCase("ko-KR");
 
 type TimelineEntry = { note: DiaryNote; link: DiaryLink };
-export type ProjectTimeline = { key: string; title: string; entries: TimelineEntry[]; latest: TimelineEntry; pending: number; status?: TopicStatus };
+export type ProjectTimeline = { key: string; title: string; entries: TimelineEntry[]; latest: TimelineEntry; pending: number; status?: TopicStatus; priority?: TopicPriority };
 export const diaryTime = (iso: string) => new Intl.DateTimeFormat("ko-KR", {
   year: "numeric", month: "short", day: "numeric", hour: "2-digit", minute: "2-digit", timeZone: "Asia/Seoul",
 }).format(new Date(iso));
@@ -21,11 +21,18 @@ export function buildTimeline(view: DiaryView): ProjectTimeline[] {
     }
   }
   const statuses = new Map(view.topicStatuses?.map(status => [status.key, status]));
+  const priorities = new Map(view.topicPriorities?.map(priority => [priority.key, priority]));
   return [...groups].map(([key, entries]) => {
     entries.sort((a, b) => Date.parse(a.note.createdAt) - Date.parse(b.note.createdAt));
     const title = entries.find(item => item.link.reviewed)?.link.project ?? entries[0].link.project!;
-    return { key, title, entries, latest: entries.at(-1)!, pending: entries.filter(item => !item.link.reviewed).length, status: statuses.get(key) };
-  }).sort((a, b) => Date.parse(b.latest.note.createdAt) - Date.parse(a.latest.note.createdAt) || a.title.localeCompare(b.title, "ko-KR"));
+    return { key, title, entries, latest: entries.at(-1)!, pending: entries.filter(item => !item.link.reviewed).length, status: statuses.get(key), ...(priorities.has(key) ? { priority: priorities.get(key) } : {}) };
+  }).sort((a, b) => {
+    const completeA = Number(a.status?.completed ?? false), completeB = Number(b.status?.completed ?? false);
+    const rank = (project: ProjectTimeline) => TOPIC_PRIORITIES.indexOf(project.priority?.priority ?? "normal");
+    return completeA - completeB || (!completeA ? rank(a) - rank(b) : 0)
+      || Date.parse(b.latest.note.createdAt) - Date.parse(a.latest.note.createdAt)
+      || a.title.localeCompare(b.title, "ko-KR");
+  });
 }
 
 /** Only make a local, visibly unconfirmed recommendation. Never invent or persist a topic here. */
@@ -65,6 +72,7 @@ export function projectHandoff(project: ProjectTimeline) {
   return [
     `프로젝트: ${project.title}`,
     `현재 상태: ${project.status?.completed ? "완료" : "진행 중"}`,
+    ...(project.priority ? [`우선순위: ${PRIORITY_LABEL[project.priority.priority]}`] : []),
     `최신 확인 기록: ${latest.link.excerpt}`,
     `다음 단계(최신 기록 기준): ${project.status?.completed ? "없음 (프로젝트 완료)" : latest.note.checkpoint?.nextStep ?? "기록되지 않음"}`,
     "아래 시간순 기록을 읽고 업무를 이어가세요. 분류 확인은 사실 검증이나 실행 승인을 의미하지 않습니다.",
