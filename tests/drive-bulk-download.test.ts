@@ -1,3 +1,4 @@
+import { Readable } from "node:stream";
 import JSZip from "jszip";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 
@@ -15,7 +16,7 @@ vi.mock("@/lib/drive/explorer-folder-guard", () => ({
 }));
 vi.mock("@/lib/drive/explorer-download", async (original) => ({
   ...await original<typeof import("@/lib/drive/explorer-download")>(),
-  fetchExplorerFileDownload: mock.fetchDownload,
+  prepareExplorerDownload: mock.fetchDownload,
 }));
 
 import { POST } from "../app/api/drive/files/download/route";
@@ -48,11 +49,11 @@ beforeEach(() => {
   mock.findUnique.mockImplementation(async ({ where }: { where: { id: string } }) =>
     fixture.find((f) => f.id === where.id),
   );
-  mock.fetchDownload.mockImplementation(async (id, hints) => {
-    const buffer = Buffer.from(id);
-    hints.consumeBytes?.(buffer.length);
-    return { fileName: hints.nameHint, buffer, mimeType: "application/octet-stream" };
-  });
+  mock.fetchDownload.mockImplementation(async (id, hints) => ({
+    fileName: hints.nameHint,
+    mimeType: "application/octet-stream",
+    open: async () => Readable.from([Buffer.from(id)]),
+  }));
 });
 
 describe("Google Drive 자료함 다운로드", () => {
@@ -156,23 +157,73 @@ describe("Google Drive 자료함 다운로드", () => {
     expect(uniqueArchiveName(names, "같은이름", true)).toBe("같은이름 (2)");
   });
 
-  it("streams a ZIP larger than 4.5 MB and rejects known and unknown oversized downloads", async () => {
+  it("streams a ZIP over the old 100 MB limit without aggregating response bytes", async () => {
     fixture = [row("a"), row("b")];
-    mock.fetchDownload.mockImplementation(async (_, hints) => {
-      const buffer = Buffer.alloc(3 * 1024 * 1024, 2);
-      hints.consumeBytes(buffer.length);
-      return { fileName: hints.nameHint, buffer, mimeType: "application/octet-stream" };
-    });
+    fixture[0]!.size = BigInt(200 * 1024 * 1024);
+    const chunk = Buffer.alloc(1024 * 1024, 2);
+    let largest = 0, byteCount = 0;
+    mock.fetchDownload.mockImplementation(async (_, hints) => ({
+      fileName: hints.nameHint, mimeType: "application/octet-stream",
+      open: async () => Readable.from((async function* () {
+        for (let i = 0; i < 52; i++) yield chunk;
+      })()),
+    }));
     const res = await download(["a", "b"]);
     expect(res.headers.has("content-length")).toBe(false);
-    expect((await res.arrayBuffer()).byteLength).toBeGreaterThan(4_500_000);
-    fixture[0]!.size = BigInt(101 * 1024 * 1024);
-    expect((await download(["a", "b"])).status).toBe(413);
-    fixture[0]!.size = null;
-    mock.fetchDownload.mockImplementationOnce(async (_, hints) => {
-      hints.consumeBytes(101 * 1024 * 1024);
+    const reader = res.body!.getReader();
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      largest = Math.max(largest, value.byteLength);
+      byteCount += value.byteLength;
+    }
+    expect(byteCount).toBeGreaterThan(104 * 1024 * 1024);
+    expect(largest).toBeLessThanOrEqual(1024 * 1024);
+  });
+  it("streams a single file over 100 MiB byte-for-byte", async () => {
+    fixture = [row("a", "검증.bin")];
+    const chunk = Buffer.alloc(1024 * 1024, 0xab);
+    mock.fetchDownload.mockImplementationOnce(async () => ({
+      fileName: "검증.bin", mimeType: "application/octet-stream",
+      open: async () => Readable.from((async function* () {
+        for (let i = 0; i < 102; i++) yield chunk;
+      })()),
+    }));
+    const res = await download(["a"]);
+    expect(res.headers.get("X-Drive-Archive-Files")).toBeNull();
+    expect(res.headers.get("content-disposition")).toContain(encodeURIComponent("검증.bin"));
+    const reader = res.body!.getReader();
+    let bytes = 0;
+    for (;;) {
+      const { value, done } = await reader.read();
+      if (done) break;
+      expect(value[0]).toBe(0xab);
+      expect(value[value.length - 1]).toBe(0xab);
+      bytes += value.byteLength;
+    }
+    expect(bytes).toBe(102 * 1024 * 1024);
+  });
+  it("accepts a browser-native form without weakening the session or origin check", async () => {
+    fixture = [row("a")];
+    const request = (site: string) => new Request("https://crm.example/api/drive/files/download", {
+      method: "POST", body: new URLSearchParams([["id", "a"]]), headers: { "Sec-Fetch-Site": site },
     });
-    expect((await download(["a", "b"])).status).toBe(413);
+    expect(await (await POST(request("same-origin"))).text()).toBe("a");
+    expect((await POST(request("cross-site"))).status).toBe(403);
+    mock.session.mockResolvedValueOnce(null);
+    expect((await POST(request("same-origin"))).status).toBe(401);
+  });
+  it("aborts instead of completing a ZIP if an upstream media stream breaks", async () => {
+    fixture = [row("a"), row("b")];
+    mock.fetchDownload.mockImplementationOnce(async () => ({
+      fileName: "a", mimeType: "application/octet-stream",
+      open: async () => Readable.from((async function* () {
+        yield Buffer.from("piece");
+        throw new Error("truncated upstream");
+      })()),
+    }));
+    const res = await download(["a", "b"]);
+    await expect(res.arrayBuffer()).rejects.toThrow("truncated upstream");
   });
 
   it("returns an error instead of a partial ZIP when one source fails", async () => {

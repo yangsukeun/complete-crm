@@ -7,12 +7,13 @@ import {
   loadDriveAccessActor,
 } from "@/lib/drive/folder-access";
 import {
+  asDownloadStream,
   attachmentDownloadHeaders,
-  fetchExplorerFileDownload,
+  prepareExplorerDownload,
 } from "@/lib/drive/explorer-download";
 
 export const runtime = "nodejs";
-export const maxDuration = 120;
+export const maxDuration = 300;
 
 type RouteCtx = { params: Promise<{ id: string }> };
 
@@ -77,16 +78,12 @@ export async function GET(_req: Request, ctx: RouteCtx) {
       return NextResponse.json({ error: access.error }, { status: access.status });
     }
 
-    const payload = await fetchExplorerFileDownload(row.driveFileId, {
-      nameHint: row.name,
-      mimeHint: row.mimeType,
+    const source = await prepareExplorerDownload(row.driveFileId, {
+      nameHint: row.name, mimeHint: row.mimeType, signal: _req.signal,
     });
-
-    return new Response(new Uint8Array(payload.buffer), {
-      headers: {
-        ...attachmentDownloadHeaders(payload.fileName, payload.mimeType),
-        "Content-Length": String(payload.buffer.length),
-      },
+    const stream = asDownloadStream(await source.open(_req.signal));
+    return new Response(stream, {
+      headers: { ...attachmentDownloadHeaders(source.fileName, source.mimeType), "Cache-Control": "private, no-store" },
     });
   } catch (e) {
     const msg = e instanceof Error ? e.message : "";

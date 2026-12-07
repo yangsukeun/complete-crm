@@ -1,11 +1,9 @@
-import { Readable } from "node:stream";
 import { NextResponse } from "next/server";
-import JSZip from "jszip";
 import { getAppSession } from "@/auth";
 import prisma from "@/lib/prisma";
 import { assertExplorerConfigured } from "@/lib/drive/explorer-folder-guard";
 import { filterAccessibleDriveFiles, loadDriveAccessActor, loadDriveAncestorChain } from "@/lib/drive/folder-access";
-import { DRIVE_ARCHIVE_MAX_FILES, DRIVE_ARCHIVE_MAX_MIB } from "@/lib/drive/explorer-archive-policy";
+import { DRIVE_ARCHIVE_MAX_FILES } from "@/lib/drive/explorer-archive-policy";
 import {
   archiveCountError,
   DriveArchiveError,
@@ -13,24 +11,21 @@ import {
   uniqueArchiveName,
 } from "@/lib/drive/explorer-archive";
 import {
+  asDownloadStream,
   attachmentDownloadHeaders,
-  fetchExplorerFileDownload,
+  prepareExplorerDownload,
   sanitizeDownloadName,
 } from "@/lib/drive/explorer-download";
 
+import { streamExplorerArchive, type StreamedArchiveEntry } from "@/lib/drive/explorer-zip-stream";
+
 export const runtime = "nodejs";
-export const maxDuration = 120;
+export const maxDuration = 300;
 
 const entrySelect = {
   id: true, name: true, parentId: true, mimeType: true,
-  driveFileId: true, isFolder: true, size: true,
+  driveFileId: true, isFolder: true,
 } as const;
-const MAX_BYTES = DRIVE_ARCHIVE_MAX_MIB * 1024 * 1024;
-const sizeError = () => new DriveArchiveError(
-  `한 번에 ${DRIVE_ARCHIVE_MAX_MIB}MB까지 압축할 수 있습니다. 선택을 나눠 다시 시도해 주세요.`,
-  413,
-);
-
 async function filterByFolder<T extends { id: string; name: string; parentId: string | null; isFolder: boolean }>(
   actor: NonNullable<Awaited<ReturnType<typeof loadDriveAccessActor>>>,
   entries: T[],
@@ -59,7 +54,15 @@ export async function POST(req: Request) {
     }
     const { explorerRootId } = configured;
 
-    const body = (await req.json().catch(() => null)) as { ids?: unknown } | null;
+    // Browser form submission hands the response stream to its native
+    // download manager instead of holding the whole file in a JS Blob.
+    if (req.headers.get("sec-fetch-site") === "cross-site") {
+      throw new DriveArchiveError("같은 사이트에서 다운로드를 요청해 주세요.", 403);
+    }
+    const formRequest = req.headers.get("content-type")?.startsWith("application/x-www-form-urlencoded");
+    const form = formRequest ? await req.formData().catch(() => null) : null;
+    const body = formRequest ? { ids: form?.getAll("id") } :
+      (await req.json().catch(() => null)) as { ids?: unknown } | null;
     if (!Array.isArray(body?.ids) || body.ids.length === 0 || body.ids.some(
       (x) => typeof x !== "string" || x.trim().length === 0 || x.length > 128,
     )) {
@@ -84,14 +87,12 @@ export async function POST(req: Request) {
     if (selected.length === 1 && !selected[0]!.isFolder) {
       const row = selected[0]!;
       if (!row.driveFileId) throw new DriveArchiveError("다운로드할 파일을 찾을 수 없습니다.", 404);
-      const payload = await fetchExplorerFileDownload(row.driveFileId, {
-        nameHint: row.name, mimeHint: row.mimeType,
+      const source = await prepareExplorerDownload(row.driveFileId, {
+        nameHint: row.name, mimeHint: row.mimeType, signal: req.signal,
       });
-      return new Response(new Uint8Array(payload.buffer), {
-        headers: {
-          ...attachmentDownloadHeaders(payload.fileName, payload.mimeType),
-          "Content-Length": String(payload.buffer.length),
-        },
+      const stream = asDownloadStream(await source.open(req.signal));
+      return new Response(stream, {
+        headers: { ...attachmentDownloadHeaders(source.fileName, source.mimeType), "Cache-Control": "private, no-store" },
       });
     }
 
@@ -137,47 +138,38 @@ export async function POST(req: Request) {
     }
 
     const files = plan.filter((entry) => !entry.row.isFolder);
-    const expectedBytes = files.reduce((sum, entry) => sum + Number(entry.row.size ?? 0), 0);
-    if (expectedBytes > MAX_BYTES) throw sizeError();
-    let bytes = 0;
-    const consumeBytes = (size: number) => {
-      bytes += size;
-      if (bytes > MAX_BYTES) throw sizeError();
-    };
-
-    const zip = new JSZip();
     const names = new Map<string, Set<string>>();
     const usedIn = (path: string) => {
       let set = names.get(path);
       if (!set) names.set(path, set = new Set());
       return set;
     };
+    const archiveEntries: StreamedArchiveEntry[] = [];
     for (const { parentPath, folderPath } of plan) {
       if (!folderPath) continue;
       usedIn(parentPath).add(folderPath.slice(parentPath.length, -1).toLowerCase());
-      zip.folder(folderPath);
+      archiveEntries.push({ path: folderPath, kind: "folder" });
     }
 
+    // Resolve all names, supported formats and file availability before
+    // returning an attachment, but don't read or buffer the media here.
     for (let i = 0; i < files.length; i += 6) {
-      // Avoid returning a seemingly complete ZIP when an upstream download fails.
       const group = await Promise.allSettled(files.slice(i, i + 6).map(async ({ row, parentPath }) => {
-        const payload = await fetchExplorerFileDownload(row.driveFileId!, {
-          nameHint: row.name, mimeHint: row.mimeType, consumeBytes,
+        const source = await prepareExplorerDownload(row.driveFileId!, {
+          nameHint: row.name, mimeHint: row.mimeType, signal: req.signal,
         });
-        return { parentPath, payload };
+        return { parentPath, source };
       }));
-      if (bytes > MAX_BYTES) throw sizeError();
       for (const result of group) {
         if (result.status === "rejected") {
-          if (result.reason instanceof DriveArchiveError) throw result.reason;
           const error = result.reason instanceof Error ? result.reason.message : "";
           if (error === "UNSUPPORTED_GOOGLE_FILE") {
             throw new DriveArchiveError("다운로드를 지원하지 않는 Google 파일 형식이 포함되어 있습니다.", 422);
           }
-          throw new DriveArchiveError("일부 파일을 Google 드라이브에서 읽지 못했습니다. 잠시 후 다시 시도하거나 선택을 나눠 받아 주세요.", 502);
+          throw new DriveArchiveError("일부 파일을 Google 드라이브에서 읽지 못했습니다. 잠시 후 다시 시도해 주세요.", 502);
         }
-        const { parentPath, payload } = result.value;
-        zip.file(`${parentPath}${uniqueArchiveName(usedIn(parentPath), payload.fileName)}`, payload.buffer);
+        const { parentPath, source } = result.value;
+        archiveEntries.push({ path: `${parentPath}${uniqueArchiveName(usedIn(parentPath), source.fileName)}`, kind: "file", source });
       }
     }
 
@@ -185,10 +177,7 @@ export async function POST(req: Request) {
     const zipName = selected.length === 1
       ? sanitizeDownloadName(`${plan[0]?.folderPath?.slice(0, -1) ?? "folder"}.zip`)
       : `drive-${stamp}.zip`;
-    const stream = Readable.toWeb(zip.generateNodeStream({
-      streamFiles: true,
-      compression: "STORE",
-    }) as Readable) as ReadableStream<Uint8Array>;
+    const stream = streamExplorerArchive(archiveEntries, req.signal);
     return new Response(stream, {
       headers: {
         ...attachmentDownloadHeaders(zipName, "application/zip"),

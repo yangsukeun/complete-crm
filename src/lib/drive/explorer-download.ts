@@ -1,4 +1,4 @@
-import { Readable } from "stream";
+import { Readable, addAbortSignal } from "node:stream";
 import { getDriveV3 } from "@/lib/google-drive-admin";
 
 const GOOGLE_APPS_EXPORT: Record<string, { mime: string; ext: string }> = {
@@ -31,80 +31,50 @@ function ensureExt(name: string, ext: string): string {
   return `${name}${ext}`;
 }
 
-async function streamToBuffer(
-  stream: NodeJS.ReadableStream,
-  consumeBytes?: (bytes: number) => void,
-): Promise<Buffer> {
-  const chunks: Buffer[] = [];
-  for await (const chunk of stream) {
-    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
-    consumeBytes?.(buffer.length);
-    chunks.push(buffer);
-  }
-  return Buffer.concat(chunks);
-}
-
-export type ExplorerDownloadPayload = {
+export type ExplorerDownloadSource = {
   fileName: string;
   mimeType: string;
-  buffer: Buffer;
+  open: (signal?: AbortSignal) => Promise<Readable>;
 };
 
-/**
- * Google Drive 파일 바이너리(또는 Workspace export)를 버퍼로 가져온다.
- */
-export async function fetchExplorerFileDownload(
+/** Resolve the name/type up front without downloading the file. */
+export async function prepareExplorerDownload(
   driveFileId: string,
-  opts?: { nameHint?: string | null; mimeHint?: string | null; consumeBytes?: (bytes: number) => void }
-): Promise<ExplorerDownloadPayload> {
+  opts?: { nameHint?: string | null; mimeHint?: string | null; signal?: AbortSignal }
+): Promise<ExplorerDownloadSource> {
   const drive = getDriveV3();
   const meta = await drive.files.get({
-    fileId: driveFileId,
-    fields: "id,name,mimeType,size",
-    supportsAllDrives: true,
-  });
+    fileId: driveFileId, fields: "id,name,mimeType", supportsAllDrives: true,
+  }, { signal: opts?.signal });
   const mime = String(meta.data.mimeType ?? opts?.mimeHint ?? "application/octet-stream");
-  const baseName = sanitizeDownloadName(
-    String(meta.data.name ?? opts?.nameHint ?? "download")
-  );
-
-  if (mime === "application/vnd.google-apps.folder") {
-    throw new Error("FOLDER_NOT_DOWNLOADABLE");
-  }
-
+  const baseName = sanitizeDownloadName(String(meta.data.name ?? opts?.nameHint ?? "download"));
   const exportSpec = GOOGLE_APPS_EXPORT[mime];
-  if (exportSpec) {
-    const exportRes = await drive.files.export(
-      { fileId: driveFileId, mimeType: exportSpec.mime },
-      { responseType: "arraybuffer" }
-    );
-    const data = exportRes.data as ArrayBuffer;
-    opts?.consumeBytes?.(data.byteLength);
-    return {
-      fileName: ensureExt(baseName, exportSpec.ext),
-      mimeType: exportSpec.mime,
-      buffer: Buffer.from(data),
-    };
-  }
 
-  if (mime.startsWith("application/vnd.google-apps.")) {
+  if (!exportSpec && mime.startsWith("application/vnd.google-apps.")) {
     throw new Error("UNSUPPORTED_GOOGLE_FILE");
   }
-
-  const mediaRes: unknown = await drive.files.get(
-    { fileId: driveFileId, alt: "media", supportsAllDrives: true },
-    { responseType: "stream" }
-  );
-  const nodeStream = (mediaRes as { data?: NodeJS.ReadableStream }).data;
-  if (!nodeStream || typeof (nodeStream as Readable).pipe !== "function") {
-    throw new Error("STREAM_FAILED");
-  }
-  const buffer = await streamToBuffer(nodeStream, opts?.consumeBytes);
   return {
-    fileName: baseName,
-    mimeType: mime || "application/octet-stream",
-    buffer,
+    fileName: exportSpec ? ensureExt(baseName, exportSpec.ext) : baseName,
+    mimeType: exportSpec?.mime ?? mime,
+    open: async (signal) => {
+      signal?.throwIfAborted();
+      const response = exportSpec
+        ? await drive.files.export({ fileId: driveFileId, mimeType: exportSpec.mime }, { responseType: "stream", signal })
+        : await drive.files.get({ fileId: driveFileId, alt: "media", supportsAllDrives: true }, { responseType: "stream", signal });
+      const stream = (response as { data?: Readable }).data;
+      if (!stream || typeof stream.pipe !== "function" || typeof stream.destroy !== "function") {
+        throw new Error("STREAM_FAILED");
+      }
+      return signal ? addAbortSignal(signal, stream) : stream;
+    },
   };
+}
+
+/** Count bytes rather than chunks, to avoid a large queue with Drive media chunks. */
+export function asDownloadStream(stream: Readable) {
+  return Readable.toWeb(stream, {
+    strategy: { highWaterMark: 64 * 1024, size: (chunk: Uint8Array) => chunk.byteLength },
+  }) as ReadableStream<Uint8Array>;
 }
 
 export function attachmentDownloadHeaders(

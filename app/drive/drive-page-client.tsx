@@ -1296,33 +1296,7 @@ export function DrivePageClient({
     }
   };
 
-  const filenameFromDisposition = (header: string | null, fallback: string) => {
-    if (!header) return fallback;
-    const star = /filename\*=UTF-8''([^;]+)/i.exec(header);
-    if (star?.[1]) {
-      try {
-        return decodeURIComponent(star[1].trim());
-      } catch {
-        /* ignore */
-      }
-    }
-    const plain = /filename="?([^";]+)"?/i.exec(header);
-    return plain?.[1]?.trim() || fallback;
-  };
-
-  const triggerBlobDownload = (blob: Blob, fileName: string) => {
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = fileName;
-    a.rel = "noopener";
-    document.body.appendChild(a);
-    a.click();
-    a.remove();
-    window.setTimeout(() => URL.revokeObjectURL(url), 30_000);
-  };
-
-  const downloadFilesByIds = async (ids: string[]) => {
+  const downloadFilesByIds = (ids: string[]) => {
     const unique = [...new Set(ids)].filter(Boolean);
     if (unique.length === 0) {
       showToast("다운로드할 파일이나 폴더를 선택하세요.");
@@ -1334,30 +1308,27 @@ export function DrivePageClient({
     }
     if (batchBusy) return;
     setBatchBusy(true);
+    const form = document.createElement("form");
+    form.action = "/api/drive/files/download";
+    form.method = "POST";
+    form.target = "_blank";
+    form.rel = "noopener noreferrer";
+    for (const id of unique) {
+      const input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "id";
+      input.value = id;
+      form.appendChild(input);
+    }
+    document.body.appendChild(form);
     try {
-      const res = await fetch("/api/drive/files/download", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ ids: unique }),
-      });
-      if (!res.ok) {
-        const body = await res.json().catch(() => ({}));
-        throw new Error(body?.error || "다운로드 실패");
-      }
-      const blob = await res.blob();
-      const name = filenameFromDisposition(
-        res.headers.get("Content-Disposition"),
-        unique.length > 1 ? "drive-download.zip" : "download"
-      );
-      triggerBlobDownload(blob, name);
-      const archiveCount = res.headers.get("X-Drive-Archive-Files");
-      showToast(archiveCount === null
-        ? "다운로드를 시작했습니다."
-        : `ZIP 다운로드를 시작했습니다. (파일 ${archiveCount}개)`);
-    } catch (e) {
-      showToast(e instanceof Error ? e.message : "다운로드 실패");
+      form.submit();
+      showToast("다운로드를 요청했습니다. 진행률은 브라우저 다운로드에서 확인하세요.");
+    } catch {
+      showToast("다운로드 요청을 시작하지 못했습니다.");
     } finally {
-      setBatchBusy(false);
+      form.remove();
+      window.setTimeout(() => setBatchBusy(false), 450);
     }
   };
 
