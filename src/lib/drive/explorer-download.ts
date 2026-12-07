@@ -31,10 +31,15 @@ function ensureExt(name: string, ext: string): string {
   return `${name}${ext}`;
 }
 
-async function streamToBuffer(stream: NodeJS.ReadableStream): Promise<Buffer> {
+async function streamToBuffer(
+  stream: NodeJS.ReadableStream,
+  consumeBytes?: (bytes: number) => void,
+): Promise<Buffer> {
   const chunks: Buffer[] = [];
   for await (const chunk of stream) {
-    chunks.push(Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk));
+    const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    consumeBytes?.(buffer.length);
+    chunks.push(buffer);
   }
   return Buffer.concat(chunks);
 }
@@ -50,7 +55,7 @@ export type ExplorerDownloadPayload = {
  */
 export async function fetchExplorerFileDownload(
   driveFileId: string,
-  opts?: { nameHint?: string | null; mimeHint?: string | null }
+  opts?: { nameHint?: string | null; mimeHint?: string | null; consumeBytes?: (bytes: number) => void }
 ): Promise<ExplorerDownloadPayload> {
   const drive = getDriveV3();
   const meta = await drive.files.get({
@@ -74,6 +79,7 @@ export async function fetchExplorerFileDownload(
       { responseType: "arraybuffer" }
     );
     const data = exportRes.data as ArrayBuffer;
+    opts?.consumeBytes?.(data.byteLength);
     return {
       fileName: ensureExt(baseName, exportSpec.ext),
       mimeType: exportSpec.mime,
@@ -93,7 +99,7 @@ export async function fetchExplorerFileDownload(
   if (!nodeStream || typeof (nodeStream as Readable).pipe !== "function") {
     throw new Error("STREAM_FAILED");
   }
-  const buffer = await streamToBuffer(nodeStream);
+  const buffer = await streamToBuffer(nodeStream, opts?.consumeBytes);
   return {
     fileName: baseName,
     mimeType: mime || "application/octet-stream",

@@ -54,6 +54,7 @@ import {
 } from "@/components/ui/dropdown-menu";
 import { FolderPickerModal, type FolderPickerSelection } from "@/components/drive/folder-picker-modal";
 import { DrivePreviewLightbox } from "@/components/drive/drive-preview-lightbox";
+import { DRIVE_ARCHIVE_MAX_FILES } from "@/lib/drive/explorer-archive-policy";
 import { isExplorerImageFile } from "@/lib/drive/explorer-preview";
 import { postExplorerFolder } from "@/lib/drive/explorer-folder-api";
 import {
@@ -1324,7 +1325,11 @@ export function DrivePageClient({
   const downloadFilesByIds = async (ids: string[]) => {
     const unique = [...new Set(ids)].filter(Boolean);
     if (unique.length === 0) {
-      showToast("다운로드할 파일을 선택하세요.");
+      showToast("다운로드할 파일이나 폴더를 선택하세요.");
+      return;
+    }
+    if (unique.length > DRIVE_ARCHIVE_MAX_FILES) {
+      showToast(`한 번에 ${DRIVE_ARCHIVE_MAX_FILES}개까지 다운로드할 수 있습니다.`);
       return;
     }
     if (batchBusy) return;
@@ -1345,23 +1350,10 @@ export function DrivePageClient({
         unique.length > 1 ? "drive-download.zip" : "download"
       );
       triggerBlobDownload(blob, name);
-      const skippedFolders = Number(res.headers.get("X-Drive-Skipped-Folders") || 0);
-      const errCount = Number(res.headers.get("X-Drive-Download-Errors") || 0);
-      if (skippedFolders > 0 || errCount > 0) {
-        showToast(
-          [
-            "다운로드 완료",
-            skippedFolders > 0 ? `폴더 ${skippedFolders}개 제외` : null,
-            errCount > 0 ? `${errCount}건 실패` : null,
-          ]
-            .filter(Boolean)
-            .join(" · ")
-        );
-      } else {
-        showToast(
-          unique.length > 1 ? `${unique.length}개 파일을 zip으로 받았습니다.` : "다운로드를 시작했습니다."
-        );
-      }
+      const archiveCount = res.headers.get("X-Drive-Archive-Files");
+      showToast(archiveCount === null
+        ? "다운로드를 시작했습니다."
+        : `ZIP 다운로드를 시작했습니다. (파일 ${archiveCount}개)`);
     } catch (e) {
       showToast(e instanceof Error ? e.message : "다운로드 실패");
     } finally {
@@ -1371,18 +1363,14 @@ export function DrivePageClient({
 
   const handleBatchDownload = () => {
     const ids = displayFiles
-      .filter((f) => selectedIds.has(f.id) && !f.isFolder && !f.uploading && !f.creating)
+      .filter((f) => selectedIds.has(f.id) && !f.uploading && !f.creating)
       .map((f) => f.id);
-    if (ids.length === 0) {
-      showToast("파일만 다운로드할 수 있습니다. (폴더 제외)");
-      return;
-    }
     void downloadFilesByIds(ids);
   };
 
   const handleDownloadFile = (file: DriveFileRow) => {
-    if (file.isFolder || file.uploading || file.creating) {
-      showToast("파일만 다운로드할 수 있습니다.");
+    if (file.uploading || file.creating) {
+      showToast("업로드 또는 생성이 끝난 뒤 다운로드할 수 있습니다.");
       return;
     }
     void downloadFilesByIds([file.id]);
@@ -2249,7 +2237,7 @@ export function DrivePageClient({
               ) : (
                 <Download className="size-3.5" />
               )}
-              다운로드
+              선택 다운로드 (최대 {DRIVE_ARCHIVE_MAX_FILES}개)
             </Button>
             <Button
               type="button"
@@ -2523,6 +2511,20 @@ export function DrivePageClient({
                     onClick={() => openFolder(file)}
                   >
                     열기
+                  </Button>
+                  <Button
+                    type="button"
+                    variant="outline"
+                    size="sm"
+                    className="h-7 gap-1 px-2 text-xs"
+                    disabled={batchBusy}
+                    onClick={(e) => {
+                      e.stopPropagation();
+                      handleDownloadFile(file);
+                    }}
+                  >
+                    <Download className="size-3.5" />
+                    폴더 다운로드
                   </Button>
                   {desktop && (
                     <Button
@@ -2892,11 +2894,17 @@ export function DrivePageClient({
                         </DropdownMenuTrigger>
                         <DropdownMenuContent align="end" className="w-40">
                           {file.isFolder ? (
-                            <DropdownMenuItem
-                              onSelect={() => openFolder(file)}
-                            >
-                              열기
-                            </DropdownMenuItem>
+                            <>
+                              <DropdownMenuItem onSelect={() => openFolder(file)}>
+                                열기
+                              </DropdownMenuItem>
+                              <DropdownMenuItem
+                                disabled={batchBusy}
+                                onSelect={() => handleDownloadFile(file)}
+                              >
+                                폴더 다운로드
+                              </DropdownMenuItem>
+                            </>
                           ) : (
                             <>
                               <DropdownMenuItem

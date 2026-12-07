@@ -1,0 +1,2 @@
+export const DRIVE_ARCHIVE_MAX_FILES = 100;
+export const DRIVE_ARCHIVE_MAX_MIB = 100;
