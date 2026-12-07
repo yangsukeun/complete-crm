@@ -29,3 +29,12 @@ test('attempts auto download using a mounted anchor and preserves its URL on blo
  expect(remove).toHaveBeenCalledOnce();
  expect(revoke).not.toHaveBeenCalled();
 });
+
+test('writes print setup in the SpreadsheetML order required by Excel',async()=>{
+ const {default:JSZip}=await import('jszip');
+ const file=await exportSettlement(initialState('2026-11'));
+ const zip=await JSZip.loadAsync(file);
+ const xml=await zip.file('xl/worksheets/sheet1.xml')!.async('string');
+ expect(xml).toMatch(/<pageMargins\b[^>]*\/>\s*<pageSetup\b[^>]*paperSize="9"[^>]*orientation="portrait"[^>]*\/>\s*<ignoredErrors>/);
+ expect(xml.match(/<pageSetup\b/g)).toHaveLength(1);
+});
